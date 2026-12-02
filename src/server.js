@@ -8,10 +8,62 @@ const productRoutes = require('./routes/productRoutes');
 const app = express();
 const PORT = Number.parseInt(process.env.PORT, 10) || 3000;
 
-app.use(express.json());
+let dbReady = false;
+let lastInitError = null;
+let initInFlight = null;
+
+async function ensureSchemaAndSeed() {
+  if (initInFlight) {
+    return initInFlight;
+  }
+
+  initInFlight = (async () => {
+    await initDb({ closePool: false });
+
+    if (process.env.AUTO_SEED_ON_EMPTY === 'true') {
+      const countRes = await query('SELECT COUNT(*)::INTEGER AS total FROM products;');
+      if (countRes.rows[0].total === 0) {
+        await seedCatalog({ closePool: false });
+      }
+    }
+
+    dbReady = true;
+    lastInitError = null;
+  })().finally(() => {
+    initInFlight = null;
+  });
+
+  return initInFlight;
+}
+
+app.use(express.json({ limit: '5mb' }));
 
 app.get('/api/health', async (req, res, next) => {
   try {
+    if (!dbReady && process.env.AUTO_INIT_DB !== 'false') {
+      if (initInFlight) {
+        return res.status(503).json({
+          status: 'initializing',
+          database: 'connecting',
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      if (lastInitError) {
+        try {
+          await ensureSchemaAndSeed();
+        } catch (initErr) {
+          lastInitError = initErr.message;
+          return res.status(503).json({
+            status: 'degraded',
+            database: 'unavailable',
+            message: initErr.message,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
     const [extResult, countResult] = await Promise.all([
       query("SELECT extname, extversion FROM pg_extension WHERE extname = 'vector';"),
       query('SELECT COUNT(*)::INTEGER AS total_products FROM products;'),
@@ -49,6 +101,13 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   console.error(`[ERROR] ${req.method} ${req.originalUrl}:`, err);
 
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({
+      error: 'Payload Too Large',
+      message: 'Request payload exceeds the 5MB limit.',
+    });
+  }
+
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({
       error: 'Bad Request',
@@ -68,21 +127,36 @@ app.use((err, req, res, next) => {
   });
 });
 
-async function startServer() {
-  if (process.env.AUTO_INIT_DB !== 'false') {
-    await initDb({ closePool: false });
-  }
-
-  if (process.env.AUTO_SEED_ON_EMPTY === 'true') {
-    const countRes = await query('SELECT COUNT(*)::INTEGER AS total FROM products;');
-    if (countRes.rows[0].total === 0) {
-      await seedCatalog({ closePool: false });
+async function initializeDatabaseWithRetry(maxAttempts = 3, delayMs = 3000) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await ensureSchemaAndSeed();
+      return;
+    } catch (err) {
+      lastInitError = err.message;
+      console.error(
+        `Database initialization attempt ${attempt}/${maxAttempts} failed: ${err.message}`
+      );
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
   }
+}
 
+async function startServer() {
   const server = app.listen(PORT, () => {
     console.log(`stride-copilot-ai server listening on http://localhost:${PORT}`);
   });
+
+  if (process.env.AUTO_INIT_DB !== 'false') {
+    initializeDatabaseWithRetry().catch((err) => {
+      lastInitError = err.message;
+      console.error('Background database initialization failed:', err);
+    });
+  } else {
+    dbReady = true;
+  }
 
   const shutdown = (signal) => {
     console.log(`Received ${signal}. Shutting down gracefully...`);

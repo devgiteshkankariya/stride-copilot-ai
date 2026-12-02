@@ -51,6 +51,13 @@ const CREATE_POLICY_CHUNKS_TABLE_SQL = `
  * @returns {Promise<void>}
  */
 async function ensureDatabaseExists() {
+  const parsedUrl = new URL(process.env.DATABASE_URL);
+  const dbName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
+
+  console.log(
+    `Checking PostgreSQL connectivity -> host: ${parsedUrl.hostname}:${parsedUrl.port || 5432}, db: ${dbName}, ssl: ${Boolean(getSslConfig())}`
+  );
+
   try {
     await pool.query('SELECT 1');
     return;
@@ -59,9 +66,6 @@ async function ensureDatabaseExists() {
       throw err;
     }
   }
-
-  const parsedUrl = new URL(process.env.DATABASE_URL);
-  const dbName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
 
   if (!dbName) {
     throw new Error('DATABASE_URL must specify a target database name.');
@@ -76,11 +80,14 @@ async function ensureDatabaseExists() {
 
   console.log(`Database "${dbName}" does not exist. Creating it via maintenance database...`);
 
+  const connectionTimeoutMs =
+    Number.parseInt(process.env.DB_CONNECTION_TIMEOUT_MS, 10) || 15000;
+
   const maintenancePool = new Pool({
     connectionString: maintenanceUrl.toString(),
     ssl: getSslConfig(),
     max: 1,
-    connectionTimeoutMillis: 5000,
+    connectionTimeoutMillis: connectionTimeoutMs,
   });
 
   try {

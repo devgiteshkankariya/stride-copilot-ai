@@ -66,4 +66,7 @@ src/
 - `GET /api/health` — Checks PostgreSQL connectivity, active `pgvector` extension version, and `products` row count.
 - `GET /api/products?limit=20&offset=0` — Paginated product list (`limit` max `100`, ordered by `id ASC`).
 - `GET /api/products/:id` — Fetch a single footwear product by numeric ID (`400` on invalid ID, `404` if not found).
+- `POST /api/products` — Create a single footwear product (`201` on success, `400` on validation errors, `409` on duplicate SKU).
+- `POST /api/products/bulk` — Bulk insert or upsert up to `2,000` footwear products per request in transactional batches of `500` (`?onConflict=ignore|update`).
+- `POST /api/products/seed` — Trigger the idempotent 10,000-row footwear catalog seed over HTTP.
 

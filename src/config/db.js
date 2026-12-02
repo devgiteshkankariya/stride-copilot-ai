@@ -19,12 +19,15 @@ function getSslConfig() {
     : false;
 }
 
+const connectionTimeoutMs =
+  Number.parseInt(process.env.DB_CONNECTION_TIMEOUT_MS, 10) || 15000;
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: getSslConfig(),
   max: 20,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 5000,
+  connectionTimeoutMillis: connectionTimeoutMs,
 });
 
 pool.on('error', (err) => {
