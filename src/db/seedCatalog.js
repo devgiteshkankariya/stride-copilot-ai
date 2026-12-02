@@ -337,9 +337,10 @@ function buildBatchInsertQuery(rows) {
 
 /**
  * Seed 10,000 footwear catalog records in batches of 500 inside transactions.
+ * @param {{ closePool?: boolean }} [options]
  * @returns {Promise<number>} Total rows in products after seeding
  */
-async function seedCatalog() {
+async function seedCatalog({ closePool = true } = {}) {
   const startTime = Date.now();
   const rng = createRng(20261129);
   const client = await pool.connect();
@@ -381,7 +382,9 @@ async function seedCatalog() {
     return totalCount;
   } finally {
     client.release();
-    await pool.end();
+    if (closePool) {
+      await pool.end();
+    }
   }
 }
 

@@ -5,16 +5,23 @@ if (!process.env.DATABASE_URL) {
   throw new Error('DATABASE_URL environment variable is required');
 }
 
-// Enable SSL explicitly via DB_SSL=true, or by default in production unless DB_SSL=false.
-const useSsl =
-  process.env.DB_SSL === 'true' ||
-  (process.env.NODE_ENV === 'production' && process.env.DB_SSL !== 'false');
+/**
+ * Compute PostgreSQL SSL configuration based on DB_SSL and NODE_ENV.
+ * @returns {boolean | { rejectUnauthorized: boolean }}
+ */
+function getSslConfig() {
+  const useSsl =
+    process.env.DB_SSL === 'true' ||
+    (process.env.NODE_ENV === 'production' && process.env.DB_SSL !== 'false');
+
+  return useSsl
+    ? { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true' }
+    : false;
+}
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: useSsl
-    ? { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true' }
-    : false,
+  ssl: getSslConfig(),
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
@@ -51,5 +58,6 @@ module.exports = {
   pool,
   query,
   testConnection,
+  getSslConfig,
 };
 

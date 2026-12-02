@@ -1,4 +1,5 @@
-const { pool } = require('../config/db');
+const { Pool } = require('pg');
+const { pool, getSslConfig } = require('../config/db');
 
 const CREATE_VECTOR_EXTENSION_SQL = 'CREATE EXTENSION IF NOT EXISTS vector;';
 const CHECK_VECTOR_EXTENSION_SQL =
@@ -45,10 +46,74 @@ const CREATE_POLICY_CHUNKS_TABLE_SQL = `
 `;
 
 /**
- * Initialize PostgreSQL extensions, tables, and indexes for stride-copilot-ai.
+ * Ensure the target database in DATABASE_URL exists; create it via the
+ * maintenance "postgres" database if PostgreSQL reports 3D000.
  * @returns {Promise<void>}
  */
-async function initDb() {
+async function ensureDatabaseExists() {
+  try {
+    await pool.query('SELECT 1');
+    return;
+  } catch (err) {
+    if (err.code !== '3D000') {
+      throw err;
+    }
+  }
+
+  const parsedUrl = new URL(process.env.DATABASE_URL);
+  const dbName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
+
+  if (!dbName) {
+    throw new Error('DATABASE_URL must specify a target database name.');
+  }
+
+  if (!/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(dbName)) {
+    throw new Error(`Invalid target database name "${dbName}" in DATABASE_URL.`);
+  }
+
+  const maintenanceUrl = new URL(process.env.DATABASE_URL);
+  maintenanceUrl.pathname = '/postgres';
+
+  console.log(`Database "${dbName}" does not exist. Creating it via maintenance database...`);
+
+  const maintenancePool = new Pool({
+    connectionString: maintenanceUrl.toString(),
+    ssl: getSslConfig(),
+    max: 1,
+    connectionTimeoutMillis: 5000,
+  });
+
+  try {
+    const existsRes = await maintenancePool.query(
+      'SELECT 1 FROM pg_database WHERE datname = $1;',
+      [dbName]
+    );
+
+    if (existsRes.rowCount === 0) {
+      const safeIdentifier = `"${dbName.replace(/"/g, '""')}"`;
+      try {
+        await maintenancePool.query(`CREATE DATABASE ${safeIdentifier};`);
+        console.log(`Database "${dbName}" created successfully.`);
+      } catch (createErr) {
+        // Ignore race condition if another ECS task created the database simultaneously.
+        if (createErr.code !== '42P04' && createErr.code !== '23505') {
+          throw createErr;
+        }
+      }
+    }
+  } finally {
+    await maintenancePool.end();
+  }
+}
+
+/**
+ * Initialize PostgreSQL extensions, tables, and indexes for stride-copilot-ai.
+ * @param {{ closePool?: boolean }} [options]
+ * @returns {Promise<void>}
+ */
+async function initDb({ closePool = true } = {}) {
+  await ensureDatabaseExists();
+
   const client = await pool.connect();
   try {
     console.log('Connected to PostgreSQL. Initializing schema...');
@@ -78,7 +143,9 @@ async function initDb() {
     throw err;
   } finally {
     client.release();
-    await pool.end();
+    if (closePool) {
+      await pool.end();
+    }
   }
 }
 
@@ -94,5 +161,5 @@ if (require.main === module) {
     });
 }
 
-module.exports = { initDb };
+module.exports = { initDb, ensureDatabaseExists };
 

@@ -1,6 +1,8 @@
 require('dotenv').config();
 const express = require('express');
 const { pool, query } = require('./config/db');
+const { initDb } = require('./db/initDb');
+const { seedCatalog } = require('./db/seedCatalog');
 const productRoutes = require('./routes/productRoutes');
 
 const app = express();
@@ -66,7 +68,18 @@ app.use((err, req, res, next) => {
   });
 });
 
-if (require.main === module) {
+async function startServer() {
+  if (process.env.AUTO_INIT_DB !== 'false') {
+    await initDb({ closePool: false });
+  }
+
+  if (process.env.AUTO_SEED_ON_EMPTY === 'true') {
+    const countRes = await query('SELECT COUNT(*)::INTEGER AS total FROM products;');
+    if (countRes.rows[0].total === 0) {
+      await seedCatalog({ closePool: false });
+    }
+  }
+
   const server = app.listen(PORT, () => {
     console.log(`stride-copilot-ai server listening on http://localhost:${PORT}`);
   });
@@ -85,6 +98,13 @@ if (require.main === module) {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+if (require.main === module) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
 }
 
 module.exports = app;
