@@ -13,19 +13,69 @@ const CREATE_PRODUCTS_TABLE_SQL = `
     brand VARCHAR(80) NOT NULL,
     category VARCHAR(50) NOT NULL,
     price_inr INTEGER NOT NULL,
+    mrp_inr INTEGER,
+    cost_inr INTEGER,
+    current_discount_pct NUMERIC(5,2) NOT NULL DEFAULT 0,
+    min_margin_pct NUMERIC(5,2) NOT NULL DEFAULT 25.00,
     stock_quantity INTEGER NOT NULL DEFAULT 0,
+    units_sold_30d INTEGER NOT NULL DEFAULT 0,
+    last_sold_at TIMESTAMP,
     available_sizes INTEGER[] NOT NULL,
     weight_grams INTEGER NOT NULL,
     colorway VARCHAR(80) NOT NULL,
     release_date DATE NOT NULL,
     description TEXT NOT NULL,
+    search_vector tsvector,
+    embedding vector(768),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
+
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS mrp_inr INTEGER;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS cost_inr INTEGER;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS current_discount_pct NUMERIC(5,2) NOT NULL DEFAULT 0;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS min_margin_pct NUMERIC(5,2) NOT NULL DEFAULT 25.00;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS units_sold_30d INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS last_sold_at TIMESTAMP;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS search_vector tsvector;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS embedding vector(768);
 
   CREATE INDEX IF NOT EXISTS idx_products_price_inr ON products (price_inr);
   CREATE INDEX IF NOT EXISTS idx_products_category ON products (category);
   CREATE INDEX IF NOT EXISTS idx_products_weight_grams ON products (weight_grams);
   CREATE INDEX IF NOT EXISTS idx_products_release_date ON products (release_date);
+  CREATE INDEX IF NOT EXISTS idx_products_units_sold_30d ON products (units_sold_30d);
+  CREATE INDEX IF NOT EXISTS idx_products_stock_quantity ON products (stock_quantity);
+  CREATE INDEX IF NOT EXISTS idx_products_embedding_hnsw
+    ON products USING hnsw (embedding vector_cosine_ops);
+  CREATE INDEX IF NOT EXISTS idx_products_search_vector_gin
+    ON products USING gin (search_vector);
+`;
+
+const CREATE_DISCOUNT_HISTORY_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS discount_history (
+    id SERIAL PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    sku VARCHAR(50) NOT NULL,
+    event_name VARCHAR(120) NOT NULL,
+    event_type VARCHAR(40) NOT NULL,
+    discount_pct NUMERIC(5,2) NOT NULL,
+    mrp_inr INTEGER NOT NULL,
+    sale_price_inr INTEGER NOT NULL,
+    cost_inr INTEGER NOT NULL,
+    gross_margin_pct NUMERIC(5,2) NOT NULL,
+    units_sold INTEGER NOT NULL DEFAULT 0,
+    revenue_inr INTEGER NOT NULL DEFAULT 0,
+    start_date DATE NOT NULL,
+    end_date DATE NOT NULL,
+    notes TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (sku, event_name, start_date)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_discount_history_product_id ON discount_history (product_id);
+  CREATE INDEX IF NOT EXISTS idx_discount_history_event_type ON discount_history (event_type);
+  CREATE INDEX IF NOT EXISTS idx_discount_history_event_name ON discount_history (event_name);
+  CREATE INDEX IF NOT EXISTS idx_discount_history_start_date ON discount_history (start_date);
 `;
 
 const CREATE_POLICY_CHUNKS_TABLE_SQL = `
@@ -137,10 +187,11 @@ async function initDb({ closePool = true } = {}) {
 
     await client.query('BEGIN');
     await client.query(CREATE_PRODUCTS_TABLE_SQL);
+    await client.query(CREATE_DISCOUNT_HISTORY_TABLE_SQL);
     await client.query(CREATE_POLICY_CHUNKS_TABLE_SQL);
     await client.query('COMMIT');
 
-    console.log('Tables and indexes verified/created: products, policy_chunks.');
+    console.log('Tables and indexes verified/created: products, discount_history, policy_chunks.');
   } catch (err) {
     try {
       await client.query('ROLLBACK');

@@ -2,6 +2,7 @@ const express = require('express');
 const {
   getAllProducts,
   getProductById,
+  getProductDiscountHistory,
   createProduct,
   bulkUploadProducts,
   seedProductsCatalog,
@@ -13,6 +14,7 @@ router.post('/seed', seedProductsCatalog);
 router.post('/bulk', bulkUploadProducts);
 router.post('/', createProduct);
 router.get('/', getAllProducts);
+router.get('/:id/discount-history', getProductDiscountHistory);
 router.get('/:id', getProductById);
 
 module.exports = router;

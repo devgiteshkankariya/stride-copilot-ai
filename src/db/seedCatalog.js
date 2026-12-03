@@ -2,7 +2,7 @@ const { pool } = require('../config/db');
 
 const TOTAL_PRODUCTS = 10000;
 const BATCH_SIZE = 500;
-const COLUMNS_PER_ROW = 11;
+const COLUMNS_PER_ROW = 17;
 
 const BRANDS = [
   { name: 'AeroStride', code: 'AS' },
@@ -272,9 +272,34 @@ function buildProductRecord(index, rng) {
 
   const sku = `${brand.code}-${category.code}-${year}-${String(index).padStart(5, '0')}`;
   const name = `${brand.name} ${family} ${edition}`;
-  const priceInr = generatePriceInr(rng, category.minPrice, category.maxPrice);
+  const mrpInr = generatePriceInr(rng, category.minPrice, category.maxPrice);
+  const activeMarkdown = rng() < 0.25 ? pick(rng, [10, 15, 20, 25]) : 0;
+  const priceInr = activeMarkdown === 0
+    ? mrpInr
+    : Math.max(999, Math.round((mrpInr * (100 - activeMarkdown)) / 100));
+  const cogsRatio = 0.44 + rng() * 0.14;
+  const costInr = Math.round(mrpInr * cogsRatio);
+
+  const releaseMs = Date.parse(`${releaseDate}T00:00:00Z`);
+  const refMs = Date.UTC(2026, 11, 3);
+  const ageDays = Math.max(0, Math.floor((refMs - releaseMs) / 86400000));
+  let minMarginPct = 18;
+  if (ageDays < 60) {
+    minMarginPct = 42;
+  } else if (ageDays <= 180) {
+    minMarginPct = 30;
+  } else if (ageDays <= 365) {
+    minMarginPct = 24;
+  }
+
   const weightGrams = randInt(rng, category.minWeight, category.maxWeight);
   const stockQuantity = rng() < 0.04 ? 0 : randInt(rng, 5, 180);
+  let unitsSold30d = 0;
+  if (stockQuantity > 0) {
+    unitsSold30d = rng() < 0.3 ? randInt(rng, 1, 12) : randInt(rng, 14, 78);
+  }
+  const daysSinceLastSale = randInt(rng, 1, 40);
+  const lastSoldAt = new Date(refMs - daysSinceLastSale * 86400000).toISOString();
   const availableSizes = generateAvailableSizes(rng);
 
   const upper = pick(rng, UPPER_TECH[category.name]);
@@ -290,7 +315,13 @@ function buildProductRecord(index, rng) {
     brand.name,
     category.name,
     priceInr,
+    mrpInr,
+    costInr,
+    activeMarkdown,
+    minMarginPct,
     stockQuantity,
+    unitsSold30d,
+    lastSoldAt,
     availableSizes,
     weightGrams,
     colorway,
@@ -321,7 +352,13 @@ function buildBatchInsertQuery(rows) {
       brand,
       category,
       price_inr,
+      mrp_inr,
+      cost_inr,
+      current_discount_pct,
+      min_margin_pct,
       stock_quantity,
+      units_sold_30d,
+      last_sold_at,
       available_sizes,
       weight_grams,
       colorway,
@@ -334,6 +371,35 @@ function buildBatchInsertQuery(rows) {
 
   return { sql, values };
 }
+
+const BACKFILL_PM_METRICS_SQL = `
+  UPDATE products
+  SET
+    mrp_inr = COALESCE(mrp_inr, price_inr),
+    cost_inr = COALESCE(cost_inr, ROUND(price_inr * (0.44 + ((id % 13) * 0.01)))::INTEGER),
+    current_discount_pct = CASE
+      WHEN mrp_inr IS NOT NULL AND mrp_inr > price_inr
+        THEN ROUND(((mrp_inr - price_inr)::NUMERIC / mrp_inr) * 100, 2)
+      ELSE current_discount_pct
+    END,
+    min_margin_pct = CASE
+      WHEN release_date >= CURRENT_DATE - INTERVAL '60 days' THEN 42.00
+      WHEN release_date >= CURRENT_DATE - INTERVAL '180 days' THEN 30.00
+      WHEN release_date >= CURRENT_DATE - INTERVAL '365 days' THEN 24.00
+      ELSE 18.00
+    END,
+    units_sold_30d = CASE
+      WHEN units_sold_30d = 0 AND stock_quantity > 0 THEN ((id * 7) % 65) + 2
+      ELSE units_sold_30d
+    END,
+    last_sold_at = COALESCE(last_sold_at, CURRENT_TIMESTAMP - (((id % 28) + 1) || ' days')::INTERVAL),
+    search_vector = COALESCE(
+      search_vector,
+      setweight(to_tsvector('english', name || ' ' || brand || ' ' || category || ' ' || colorway), 'A') ||
+      setweight(to_tsvector('english', description), 'B')
+    )
+  WHERE mrp_inr IS NULL OR cost_inr IS NULL OR search_vector IS NULL;
+`;
 
 /**
  * Seed 10,000 footwear catalog records in batches of 500 inside transactions.
@@ -370,6 +436,8 @@ async function seedCatalog({ closePool = true } = {}) {
         throw err;
       }
     }
+
+    await client.query(BACKFILL_PM_METRICS_SQL);
 
     const countResult = await client.query('SELECT COUNT(*)::INTEGER AS total_count FROM products;');
     const totalCount = countResult.rows[0].total_count;

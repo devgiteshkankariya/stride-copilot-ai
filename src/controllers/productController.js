@@ -1,5 +1,6 @@
 const { pool, query } = require('../config/db');
 const { seedCatalog } = require('../db/seedCatalog');
+const { seedPmHistory } = require('../db/seedPmHistory');
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -7,7 +8,7 @@ const DEFAULT_OFFSET = 0;
 const MAX_PG_INT = 2147483647;
 const BULK_MAX_ITEMS = 2000;
 const BULK_BATCH_SIZE = 500;
-const COLUMNS_PER_ROW = 11;
+const COLUMNS_PER_ROW = 16;
 
 const PRODUCT_COLUMNS = `
   id,
@@ -16,7 +17,13 @@ const PRODUCT_COLUMNS = `
   brand,
   category,
   price_inr,
+  mrp_inr,
+  cost_inr,
+  current_discount_pct,
+  min_margin_pct,
   stock_quantity,
+  units_sold_30d,
+  last_sold_at,
   available_sizes,
   weight_grams,
   colorway,
@@ -68,10 +75,41 @@ function validateProductPayload(raw) {
   const brand = checkString('brand', 80);
   const category = checkString('category', 50);
   const priceInr = checkInt('price_inr', { min: 1 });
+  const mrpInr = checkInt('mrp_inr', { min: 1, optional: true, defaultValue: priceInr || 1 });
+  const costInr = checkInt('cost_inr', {
+    min: 1,
+    optional: true,
+    defaultValue: Math.max(1, Math.round((priceInr || 1) * 0.48)),
+  });
   const stockQuantity = checkInt('stock_quantity', { min: 0, optional: true, defaultValue: 0 });
+  const unitsSold30d = checkInt('units_sold_30d', { min: 0, optional: true, defaultValue: 0 });
   const weightGrams = checkInt('weight_grams', { min: 1 });
   const colorway = checkString('colorway', 80);
   const description = checkString('description');
+
+  let minMarginPct = 25;
+  if (raw.min_margin_pct !== undefined) {
+    if (typeof raw.min_margin_pct !== 'number' || raw.min_margin_pct < 0 || raw.min_margin_pct > 95) {
+      errors.push('"min_margin_pct" must be a number between 0 and 95.');
+    } else {
+      minMarginPct = Number(raw.min_margin_pct.toFixed(2));
+    }
+  }
+
+  let currentDiscountPct = 0;
+  if (raw.current_discount_pct !== undefined) {
+    if (
+      typeof raw.current_discount_pct !== 'number' ||
+      raw.current_discount_pct < 0 ||
+      raw.current_discount_pct > 90
+    ) {
+      errors.push('"current_discount_pct" must be a number between 0 and 90.');
+    } else {
+      currentDiscountPct = Number(raw.current_discount_pct.toFixed(2));
+    }
+  } else if (mrpInr > priceInr) {
+    currentDiscountPct = Number((((mrpInr - priceInr) / mrpInr) * 100).toFixed(2));
+  }
 
   let availableSizes = [];
   if (
@@ -108,7 +146,12 @@ function validateProductPayload(raw) {
       brand,
       category,
       priceInr,
+      mrpInr,
+      costInr,
+      currentDiscountPct,
+      minMarginPct,
       stockQuantity,
+      unitsSold30d,
       availableSizes,
       weightGrams,
       colorway,
@@ -141,7 +184,12 @@ function buildBulkInsertQuery(rows, conflictMode) {
            brand = EXCLUDED.brand,
            category = EXCLUDED.category,
            price_inr = EXCLUDED.price_inr,
+           mrp_inr = EXCLUDED.mrp_inr,
+           cost_inr = EXCLUDED.cost_inr,
+           current_discount_pct = EXCLUDED.current_discount_pct,
+           min_margin_pct = EXCLUDED.min_margin_pct,
            stock_quantity = EXCLUDED.stock_quantity,
+           units_sold_30d = EXCLUDED.units_sold_30d,
            available_sizes = EXCLUDED.available_sizes,
            weight_grams = EXCLUDED.weight_grams,
            colorway = EXCLUDED.colorway,
@@ -156,7 +204,12 @@ function buildBulkInsertQuery(rows, conflictMode) {
       brand,
       category,
       price_inr,
+      mrp_inr,
+      cost_inr,
+      current_discount_pct,
+      min_margin_pct,
       stock_quantity,
+      units_sold_30d,
       available_sizes,
       weight_grams,
       colorway,
@@ -172,10 +225,25 @@ function buildBulkInsertQuery(rows, conflictMode) {
 }
 
 /**
- * List footwear products with offset pagination ordered by id ASC.
- * Query params:
- *  - limit: positive integer (default 20, capped at 100)
- *  - offset: non-negative integer (default 0)
+ * Parse an optional non-negative integer query param.
+ */
+function parseOptionalIntQuery(raw, name, { min = 0 } = {}) {
+  if (raw === undefined || String(raw).trim() === '') {
+    return { value: undefined };
+  }
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) {
+    return { error: `Query parameter "${name}" must be an integer >= ${min}.` };
+  }
+  const num = Number.parseInt(str, 10);
+  if (num < min || num > MAX_PG_INT) {
+    return { error: `Query parameter "${name}" must be between ${min} and ${MAX_PG_INT}.` };
+  }
+  return { value: num };
+}
+
+/**
+ * List footwear products with offset pagination and optional PM filters ordered by id ASC.
  */
 async function getAllProducts(req, res, next) {
   try {
@@ -191,38 +259,64 @@ async function getAllProducts(req, res, next) {
     }
 
     if (req.query.offset !== undefined) {
-      const rawOffset = String(req.query.offset).trim();
-      if (!/^\d+$/.test(rawOffset)) {
-        return res.status(400).json({ error: 'Query parameter "offset" must be a non-negative integer.' });
+      const parsedOffset = parseOptionalIntQuery(req.query.offset, 'offset', { min: 0 });
+      if (parsedOffset.error) {
+        return res.status(400).json({ error: parsedOffset.error });
       }
-      const parsedOffset = Number.parseInt(rawOffset, 10);
-      if (parsedOffset > MAX_PG_INT) {
-        return res.status(400).json({ error: 'Query parameter "offset" exceeds maximum allowed range.' });
-      }
-      offset = parsedOffset;
+      offset = parsedOffset.value;
     }
 
+    const intFilters = [
+      ['minPrice', 'price_inr >=', 0],
+      ['maxPrice', 'price_inr <=', 0],
+      ['size', '= ANY(available_sizes)', 1],
+      ['maxWeight', 'weight_grams <=', 1],
+      ['minStock', 'stock_quantity >=', 0],
+      ['maxStock', 'stock_quantity <=', 0],
+      ['maxUnitsSold30d', 'units_sold_30d <=', 0],
+    ];
+
+    const conditions = [];
+    const filterParams = [];
+
+    if (typeof req.query.category === 'string' && req.query.category.trim()) {
+      filterParams.push(req.query.category.trim());
+      conditions.push(`LOWER(category) = LOWER($${filterParams.length})`);
+    }
+
+    if (typeof req.query.brand === 'string' && req.query.brand.trim()) {
+      filterParams.push(req.query.brand.trim());
+      conditions.push(`LOWER(brand) = LOWER($${filterParams.length})`);
+    }
+
+    for (const [paramName, sqlOp, min] of intFilters) {
+      const parsed = parseOptionalIntQuery(req.query[paramName], paramName, { min });
+      if (parsed.error) {
+        return res.status(400).json({ error: parsed.error });
+      }
+      if (parsed.value !== undefined) {
+        filterParams.push(parsed.value);
+        if (paramName === 'size') {
+          conditions.push(`$${filterParams.length} ${sqlOp}`);
+        } else {
+          conditions.push(`${sqlOp} $${filterParams.length}`);
+        }
+      }
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limitParamIdx = filterParams.length + 1;
+    const offsetParamIdx = filterParams.length + 2;
+
     const [countResult, dataResult] = await Promise.all([
-      query('SELECT COUNT(*)::INTEGER AS total FROM products;'),
+      query(`SELECT COUNT(*)::INTEGER AS total FROM products ${whereClause};`, filterParams),
       query(
-        `SELECT
-           id,
-           sku,
-           name,
-           brand,
-           category,
-           price_inr,
-           stock_quantity,
-           available_sizes,
-           weight_grams,
-           colorway,
-           release_date,
-           description,
-           created_at
+        `SELECT ${PRODUCT_COLUMNS}
          FROM products
+         ${whereClause}
          ORDER BY id ASC
-         LIMIT $1 OFFSET $2;`,
-        [limit, offset]
+         LIMIT $${limitParamIdx} OFFSET $${offsetParamIdx};`,
+        [...filterParams, limit, offset]
       ),
     ]);
 
@@ -270,6 +364,58 @@ async function getProductById(req, res, next) {
 }
 
 /**
+ * Fetch festival, holiday, seasonal & regular discount history for a single product ID.
+ */
+async function getProductDiscountHistory(req, res, next) {
+  try {
+    const rawId = String(req.params.id || '').trim();
+    if (!/^[1-9]\d*$/.test(rawId)) {
+      return res.status(400).json({ error: 'Invalid product ID. Must be a positive integer.' });
+    }
+
+    const productId = Number.parseInt(rawId, 10);
+    if (!Number.isSafeInteger(productId) || productId > MAX_PG_INT) {
+      return res.status(400).json({ error: 'Invalid product ID. Exceeds integer range.' });
+    }
+
+    const [productRes, historyRes] = await Promise.all([
+      query(`SELECT ${PRODUCT_COLUMNS} FROM products WHERE id = $1;`, [productId]),
+      query(
+        `SELECT
+           id,
+           event_name,
+           event_type,
+           discount_pct,
+           mrp_inr,
+           sale_price_inr,
+           cost_inr,
+           gross_margin_pct,
+           units_sold,
+           revenue_inr,
+           start_date,
+           end_date,
+           notes
+         FROM discount_history
+         WHERE product_id = $1
+         ORDER BY start_date DESC;`,
+        [productId]
+      ),
+    ]);
+
+    if (productRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Product not found.' });
+    }
+
+    return res.json({
+      product: productRes.rows[0],
+      discountHistory: historyRes.rows,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
  * Create a single footwear product.
  */
 async function createProduct(req, res, next) {
@@ -289,14 +435,19 @@ async function createProduct(req, res, next) {
          brand,
          category,
          price_inr,
+         mrp_inr,
+         cost_inr,
+         current_discount_pct,
+         min_margin_pct,
          stock_quantity,
+         units_sold_30d,
          available_sizes,
          weight_grams,
          colorway,
          release_date,
          description
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        RETURNING ${PRODUCT_COLUMNS};`,
       validated.value
     );
@@ -421,12 +572,18 @@ async function seedProductsCatalog(req, res, next) {
     });
   }
 
-  seedInFlight = seedCatalog({ closePool: false });
+  seedInFlight = (async () => {
+    const totalProducts = await seedCatalog({ closePool: false });
+    const totalDiscountHistory = await seedPmHistory({ closePool: false });
+    return { totalProducts, totalDiscountHistory };
+  })();
+
   try {
-    const totalProducts = await seedInFlight;
+    const { totalProducts, totalDiscountHistory } = await seedInFlight;
     return res.status(200).json({
-      message: 'Catalog seed completed.',
+      message: 'Catalog and PM discount history seed completed.',
       totalProducts,
+      totalDiscountHistory,
     });
   } catch (err) {
     return next(err);
@@ -438,6 +595,7 @@ async function seedProductsCatalog(req, res, next) {
 module.exports = {
   getAllProducts,
   getProductById,
+  getProductDiscountHistory,
   createProduct,
   bulkUploadProducts,
   seedProductsCatalog,

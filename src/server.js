@@ -1,9 +1,13 @@
 require('dotenv').config();
 const express = require('express');
+const swaggerUi = require('swagger-ui-express');
 const { pool, query } = require('./config/db');
 const { initDb } = require('./db/initDb');
 const { seedCatalog } = require('./db/seedCatalog');
+const { seedPmHistory } = require('./db/seedPmHistory');
 const productRoutes = require('./routes/productRoutes');
+const vectorRoutes = require('./routes/vectorRoutes');
+const openApiSpec = require('./docs/openapi');
 
 const app = express();
 const PORT = Number.parseInt(process.env.PORT, 10) || 3000;
@@ -24,6 +28,7 @@ async function ensureSchemaAndSeed() {
       const countRes = await query('SELECT COUNT(*)::INTEGER AS total FROM products;');
       if (countRes.rows[0].total === 0) {
         await seedCatalog({ closePool: false });
+        await seedPmHistory({ closePool: false });
       }
     }
 
@@ -37,6 +42,22 @@ async function ensureSchemaAndSeed() {
 }
 
 app.use(express.json({ limit: '5mb' }));
+
+app.get('/', (req, res) => {
+  res.redirect('/api/docs');
+});
+
+app.get('/api/docs.json', (req, res) => {
+  res.json(openApiSpec);
+});
+
+app.use(
+  '/api/docs',
+  swaggerUi.serve,
+  swaggerUi.setup(openApiSpec, {
+    customSiteTitle: 'Stride Copilot AI — API Docs',
+  })
+);
 
 app.get('/api/health', async (req, res, next) => {
   try {
@@ -88,6 +109,7 @@ app.get('/api/health', async (req, res, next) => {
 });
 
 app.use('/api/products', productRoutes);
+app.use('/api', vectorRoutes);
 
 // 404 fallback for unmatched routes
 app.use((req, res) => {
