@@ -167,13 +167,32 @@ const openApiSpec = {
           {
             name: 'limit',
             in: 'query',
-            description: 'Number of pending products to embed in this call (1–500)',
-            schema: { type: 'integer', default: 100, minimum: 1, maximum: 500 },
+            description: 'Number of pending products to embed in this call (default 50, max 500; Free Tier limit is 100/min)',
+            schema: { type: 'integer', default: 50, minimum: 1, maximum: 500 },
           },
         ],
         responses: {
           200: { description: 'Batch embedded with remaining count' },
+          429: { description: 'Gemini Free Tier quota exceeded' },
           503: { description: 'GEMINI_API_KEY not configured' },
+        },
+      },
+    },
+    '/api/vectors/embed-products/job': {
+      post: {
+        tags: ['Vectors & Embeddings'],
+        summary: 'Start background paced embedding job (~75 products/min to respect Gemini Free Tier 100 RPM)',
+        responses: {
+          202: { description: 'Background embedding job started' },
+          409: { description: 'Background job already running' },
+          503: { description: 'GEMINI_API_KEY not configured' },
+        },
+      },
+      delete: {
+        tags: ['Vectors & Embeddings'],
+        summary: 'Stop the running background product embedding job',
+        responses: {
+          200: { description: 'Stop requested or no job running' },
         },
       },
     },

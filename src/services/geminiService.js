@@ -1,8 +1,55 @@
 const EMBEDDING_MODEL = 'gemini-embedding-001';
 const CHAT_MODEL = 'gemini-4-hydrogen';
 const EMBEDDING_DIMENSIONS = 768;
+const MAX_EMBED_RETRIES = 3;
+const MAX_RETRY_WAIT_MS = 65000;
 
 let cachedClient = null;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Extract structured quota/retry metadata from a @google/genai error.
+ */
+function parseGeminiRateLimit(err) {
+  const status = err && (err.status || err.code);
+  if (status !== 429) {
+    return { isRateLimit: false };
+  }
+
+  const rawMsg = String((err && err.message) || '');
+  const isDailyLimit = /PerDay|Daily/i.test(rawMsg);
+
+  let retryDelayMs = 10000;
+  const retryMatch = rawMsg.match(/Please retry in ([\d.]+)s/i);
+  if (retryMatch) {
+    retryDelayMs = Math.ceil(Number.parseFloat(retryMatch[1]) * 1000) + 1000;
+  } else {
+    try {
+      const parsed = JSON.parse(rawMsg);
+      const details = parsed && parsed.error && parsed.error.details;
+      if (Array.isArray(details)) {
+        const retryInfo = details.find((d) => String(d['@type'] || '').includes('RetryInfo'));
+        if (retryInfo && typeof retryInfo.retryDelay === 'string') {
+          const sec = Number.parseFloat(retryInfo.retryDelay.replace(/s$/i, ''));
+          if (Number.isFinite(sec)) {
+            retryDelayMs = Math.ceil(sec * 1000) + 1000;
+          }
+        }
+      }
+    } catch (_) {
+      // Non-JSON error message; keep default retryDelayMs
+    }
+  }
+
+  return {
+    isRateLimit: true,
+    isDailyLimit,
+    retryDelayMs: Math.min(Math.max(2000, retryDelayMs), MAX_RETRY_WAIT_MS),
+  };
+}
 
 /**
  * Lazily initialize and return the GoogleGenAI client.
@@ -51,20 +98,47 @@ async function embedTexts(texts, { taskType = 'RETRIEVAL_DOCUMENT' } = {}) {
   }
 
   const ai = getGeminiClient();
-  const response = await ai.models.embedContent({
-    model: EMBEDDING_MODEL,
-    contents: texts,
-    config: {
-      outputDimensionality: EMBEDDING_DIMENSIONS,
-      taskType,
-    },
-  });
 
-  if (!response || !Array.isArray(response.embeddings)) {
-    throw new Error('Unexpected response format from Gemini embedContent.');
+  for (let attempt = 0; attempt <= MAX_EMBED_RETRIES; attempt++) {
+    try {
+      const response = await ai.models.embedContent({
+        model: EMBEDDING_MODEL,
+        contents: texts,
+        config: {
+          outputDimensionality: EMBEDDING_DIMENSIONS,
+          taskType,
+        },
+      });
+
+      if (!response || !Array.isArray(response.embeddings)) {
+        throw new Error('Unexpected response format from Gemini embedContent.');
+      }
+
+      return response.embeddings.map((item) => item.values);
+    } catch (err) {
+      const rateLimit = parseGeminiRateLimit(err);
+      if (rateLimit.isRateLimit && !rateLimit.isDailyLimit && attempt < MAX_EMBED_RETRIES) {
+        console.warn(
+          `Gemini embedding rate limit (429). Waiting ${Math.ceil(rateLimit.retryDelayMs / 1000)}s before retry ${attempt + 1}/${MAX_EMBED_RETRIES}...`
+        );
+        await sleep(rateLimit.retryDelayMs);
+        continue;
+      }
+
+      if (rateLimit.isRateLimit) {
+        const cleanErr = new Error(
+          rateLimit.isDailyLimit
+            ? 'Gemini Free Tier daily embedding quota exhausted. Try again tomorrow or switch to a paid tier key.'
+            : `Gemini Free Tier rate limit exceeded (100 embed requests/min). Retry in ${Math.ceil(rateLimit.retryDelayMs / 1000)}s or use smaller batches (limit=20–50) / the background job endpoint.`
+        );
+        cleanErr.status = 429;
+        throw cleanErr;
+      }
+      throw err;
+    }
   }
 
-  return response.embeddings.map((item) => item.values);
+  throw new Error('Failed to generate embeddings after retries.');
 }
 
 /**

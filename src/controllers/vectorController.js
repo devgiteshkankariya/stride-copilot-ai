@@ -3,6 +3,8 @@ const {
   ingestPolicies,
   embedMissingProducts,
   getVectorStatus,
+  startBackgroundEmbeddingJob,
+  stopBackgroundEmbeddingJob,
   hybridSearch,
   getDiscountBenchmarks,
 } = require('../services/vectorService');
@@ -60,7 +62,7 @@ async function triggerProductEmbedding(req, res, next) {
   }
 
   const rawLimit = req.query.limit ?? (req.body && req.body.limit);
-  let limit = 100;
+  let limit = 50;
   if (rawLimit !== undefined) {
     const parsed = Number.parseInt(String(rawLimit), 10);
     if (!Number.isInteger(parsed) || parsed < 1) {
@@ -216,10 +218,50 @@ async function discountInsight(req, res, next) {
   }
 }
 
+/**
+ * Start a rate-limited background job to embed pending products (~75 items/min).
+ */
+async function startEmbeddingJob(req, res, next) {
+  try {
+    if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+      return res.status(503).json({ error: 'GEMINI_API_KEY environment variable is not configured.' });
+    }
+    const { started, job } = startBackgroundEmbeddingJob();
+    if (!started) {
+      return res.status(409).json({
+        error: 'Conflict',
+        message: 'Background product embedding job is already running.',
+        job,
+      });
+    }
+    return res.status(202).json({
+      message: 'Background product embedding job started (paced at ~75 products/min for Gemini Free Tier). Poll GET /api/vectors/status for progress.',
+      job,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
+ * Stop the running background product embedding job.
+ */
+async function stopEmbeddingJob(req, res) {
+  const { stopped, job } = stopBackgroundEmbeddingJob();
+  return res.status(200).json({
+    message: stopped
+      ? 'Stop requested; background job will halt after the current batch.'
+      : 'No background embedding job is currently running.',
+    job,
+  });
+}
+
 module.exports = {
   vectorStatus,
   triggerPolicyIngestion,
   triggerProductEmbedding,
+  startEmbeddingJob,
+  stopEmbeddingJob,
   searchVectors,
   discountInsight,
 };

@@ -9,8 +9,33 @@ const {
 
 const POLICIES_DIR = path.resolve(__dirname, '../../docs/policies');
 const MAX_PRODUCT_EMBED_LIMIT = 500;
-const DEFAULT_PRODUCT_EMBED_LIMIT = 100;
-const EMBED_SUB_BATCH_SIZE = 50;
+const DEFAULT_PRODUCT_EMBED_LIMIT = 50;
+const EMBED_SUB_BATCH_SIZE = 20;
+const BACKGROUND_BATCH_SIZE = 20;
+const BACKGROUND_INTERVAL_MS = 16000;
+
+const backgroundJobState = {
+  running: false,
+  stopRequested: false,
+  processedInJob: 0,
+  lastError: null,
+  startedAt: null,
+  finishedAt: null,
+};
+
+let backgroundSleepTimer = null;
+let backgroundSleepResolve = null;
+
+function sleepInterruptible(ms) {
+  return new Promise((resolve) => {
+    backgroundSleepResolve = resolve;
+    backgroundSleepTimer = setTimeout(() => {
+      backgroundSleepTimer = null;
+      backgroundSleepResolve = null;
+      resolve();
+    }, ms);
+  });
+}
 
 /**
  * Split a Markdown document into section-aligned chunks (~<= 1200 chars).
@@ -253,7 +278,76 @@ async function getVectorStatus() {
     policies: policyRes.rows[0],
     products: productRes.rows[0],
     discountHistory: historyRes.rows[0],
+    backgroundJob: {
+      running: backgroundJobState.running,
+      stopRequested: backgroundJobState.stopRequested,
+      processedInJob: backgroundJobState.processedInJob,
+      lastError: backgroundJobState.lastError,
+      startedAt: backgroundJobState.startedAt,
+      finishedAt: backgroundJobState.finishedAt,
+    },
   };
+}
+
+/**
+ * Start a rate-limited background worker (~75 items/min) to embed all pending products.
+ */
+function startBackgroundEmbeddingJob() {
+  if (backgroundJobState.running) {
+    return { started: false, job: { ...backgroundJobState } };
+  }
+
+  backgroundJobState.running = true;
+  backgroundJobState.stopRequested = false;
+  backgroundJobState.processedInJob = 0;
+  backgroundJobState.lastError = null;
+  backgroundJobState.startedAt = new Date().toISOString();
+  backgroundJobState.finishedAt = null;
+
+  (async () => {
+    try {
+      while (!backgroundJobState.stopRequested) {
+        const result = await embedMissingProducts({ limit: BACKGROUND_BATCH_SIZE });
+        backgroundJobState.processedInJob += result.embeddedNow;
+
+        if (result.products.pending_products === 0 || result.embeddedNow === 0) {
+          break;
+        }
+
+        if (!backgroundJobState.stopRequested) {
+          await sleepInterruptible(BACKGROUND_INTERVAL_MS);
+        }
+      }
+    } catch (err) {
+      backgroundJobState.lastError = err.message;
+      console.error('Background product embedding job stopped with error:', err.message);
+    } finally {
+      backgroundJobState.running = false;
+      backgroundJobState.finishedAt = new Date().toISOString();
+    }
+  })();
+
+  return { started: true, job: { ...backgroundJobState } };
+}
+
+/**
+ * Request the running background embedding job to stop gracefully.
+ */
+function stopBackgroundEmbeddingJob() {
+  if (!backgroundJobState.running) {
+    return { stopped: false, job: { ...backgroundJobState } };
+  }
+  backgroundJobState.stopRequested = true;
+  if (backgroundSleepTimer) {
+    clearTimeout(backgroundSleepTimer);
+    backgroundSleepTimer = null;
+  }
+  if (backgroundSleepResolve) {
+    const resolveFn = backgroundSleepResolve;
+    backgroundSleepResolve = null;
+    resolveFn();
+  }
+  return { stopped: true, job: { ...backgroundJobState } };
 }
 
 /**
@@ -417,6 +511,8 @@ module.exports = {
   ingestPolicies,
   embedMissingProducts,
   getVectorStatus,
+  startBackgroundEmbeddingJob,
+  stopBackgroundEmbeddingJob,
   hybridSearch,
   getDiscountBenchmarks,
 };
