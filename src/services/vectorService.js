@@ -351,35 +351,48 @@ function stopBackgroundEmbeddingJob() {
 }
 
 /**
- * Run hybrid semantic (pgvector cosine) + keyword (ts_rank) search on policy_chunks.
+ * Run hybrid semantic (pgvector HNSW) + keyword (ts_rank) search on policy_chunks.
  */
 async function searchPolicies({ queryText, queryVector, limit = 4 }) {
   const vecLiteral = toPgVectorLiteral(queryVector);
+  const candidateLimit = Math.max(limit * 3, 12);
   const res = await query(
-    `SELECT
+    `WITH candidates AS (
+       SELECT
+         id,
+         source_file,
+         content,
+         metadata,
+         search_vector,
+         (embedding <=> $1::vector) AS cosine_dist
+       FROM policy_chunks
+       WHERE embedding IS NOT NULL
+       ORDER BY embedding <=> $1::vector ASC
+       LIMIT $3
+     )
+     SELECT
        id,
        source_file,
        content,
        metadata,
        ROUND(
          (
-           0.75 * (1 - (embedding <=> $1::vector)) +
+           0.75 * (1 - cosine_dist) +
            0.25 * LEAST(1.0, COALESCE(ts_rank(search_vector, plainto_tsquery('english', $2)), 0))
          )::NUMERIC,
          4
        ) AS score
-     FROM policy_chunks
-     WHERE embedding IS NOT NULL
+     FROM candidates
      ORDER BY score DESC
-     LIMIT $3;`,
-    [vecLiteral, queryText, limit]
+     LIMIT $4;`,
+    [vecLiteral, queryText, candidateLimit, limit]
   );
 
   return res.rows;
 }
 
 /**
- * Run hybrid semantic + keyword + structured filter search on products.
+ * Run hybrid semantic (pgvector HNSW) + keyword + structured filter search on products.
  */
 async function searchProducts({
   queryText,
@@ -411,10 +424,39 @@ async function searchProducts({
     conditions.push(`stock_quantity >= $${params.length}`);
   }
 
+  const candidateLimit = Math.min(Math.max(limit * 4, 24), 100);
+  params.push(candidateLimit);
+  const candidateLimitParam = `$${params.length}`;
   params.push(limit);
-  const limitParam = `$${params.length}`;
+  const finalLimitParam = `$${params.length}`;
 
   const sql = `
+    WITH candidates AS (
+      SELECT
+        id,
+        sku,
+        name,
+        brand,
+        category,
+        price_inr,
+        mrp_inr,
+        cost_inr,
+        current_discount_pct,
+        min_margin_pct,
+        stock_quantity,
+        units_sold_30d,
+        available_sizes,
+        weight_grams,
+        colorway,
+        release_date,
+        description,
+        search_vector,
+        (embedding <=> $1::vector) AS cosine_dist
+      FROM products
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY embedding <=> $1::vector ASC
+      LIMIT ${candidateLimitParam}
+    )
     SELECT
       id,
       sku,
@@ -435,15 +477,14 @@ async function searchProducts({
       description,
       ROUND(
         (
-          0.7 * (1 - (embedding <=> $1::vector)) +
+          0.7 * (1 - cosine_dist) +
           0.3 * LEAST(1.0, COALESCE(ts_rank(search_vector, plainto_tsquery('english', $2)), 0))
         )::NUMERIC,
         4
       ) AS score
-    FROM products
-    WHERE ${conditions.join(' AND ')}
+    FROM candidates
     ORDER BY score DESC
-    LIMIT ${limitParam};
+    LIMIT ${finalLimitParam};
   `;
 
   const res = await query(sql, params);

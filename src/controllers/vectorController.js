@@ -150,6 +150,7 @@ async function discountInsight(req, res, next) {
     const minStock = body.minStock !== undefined ? Number(body.minStock) : undefined;
     const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
 
+    const t0 = Date.now();
     let { products, policies } = await hybridSearch({
       queryText: question,
       limit,
@@ -158,6 +159,7 @@ async function discountInsight(req, res, next) {
       maxPrice,
       minStock,
     });
+    const tSearch = Date.now();
 
     // If products have not been embedded yet, fall back to SQL filtering for slow movers / category matches.
     if (products.length === 0) {
@@ -195,11 +197,16 @@ async function discountInsight(req, res, next) {
     }
 
     const productIds = products.map((p) => p.id);
-    const historicalBenchmarks = await getDiscountBenchmarks({
+    let historicalBenchmarks = await getDiscountBenchmarks({
       productIds,
       category,
       eventType,
     });
+
+    if (historicalBenchmarks.length === 0 && productIds.length > 0) {
+      historicalBenchmarks = await getDiscountBenchmarks({ category, eventType });
+    }
+    const tBench = Date.now();
 
     const insightResult = await generateDiscountInsight({
       question,
@@ -208,6 +215,11 @@ async function discountInsight(req, res, next) {
       discountSummary: historicalBenchmarks,
       model,
     });
+    const tEnd = Date.now();
+
+    console.log(
+      `[Copilot] search=${tSearch - t0}ms benchmarks=${tBench - tSearch}ms gemini=${tEnd - tBench}ms total=${tEnd - t0}ms`
+    );
 
     const recommendation =
       typeof insightResult === 'string' ? insightResult : insightResult.text;

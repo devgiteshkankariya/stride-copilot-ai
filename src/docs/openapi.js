@@ -248,8 +248,8 @@ const openApiSpec = {
                   limit: { type: 'integer', default: 8 },
                   model: {
                     type: 'string',
-                    description: 'Optional Gemini chat model override (falls back automatically on 503/429)',
-                    example: 'gemini-4-hydrogen',
+                    description: 'Optional Gemini chat model override (defaults to gemini-3.5-flash-lite with automatic fallback)',
+                    example: 'gemini-3.5-flash-lite',
                   },
                 },
               },

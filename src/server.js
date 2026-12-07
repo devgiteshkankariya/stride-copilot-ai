@@ -1,5 +1,6 @@
 require('dotenv').config();
 const express = require('express');
+const cors = require('cors');
 const swaggerUi = require('swagger-ui-express');
 const { pool, query } = require('./config/db');
 const { initDb } = require('./db/initDb');
@@ -41,6 +42,18 @@ async function ensureSchemaAndSeed() {
   return initInFlight;
 }
 
+const corsOriginEnv = (process.env.CORS_ORIGIN || '*').trim();
+const corsOptions =
+  corsOriginEnv === '*'
+    ? { origin: '*' }
+    : {
+        origin: corsOriginEnv
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean),
+      };
+
+app.use(cors(corsOptions));
 app.use(express.json({ limit: '5mb' }));
 
 app.get('/', (req, res) => {

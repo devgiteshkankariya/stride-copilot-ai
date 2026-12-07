@@ -1,9 +1,10 @@
 const EMBEDDING_MODEL = 'gemini-embedding-001';
-const CHAT_MODEL = 'gemini-4-hydrogen';
-const DEFAULT_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-argon', 'gemini-3.1-flash-lite'];
+const CHAT_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-4-argon'];
 const EMBEDDING_DIMENSIONS = 768;
 const MAX_EMBED_RETRIES = 3;
 const MAX_RETRY_WAIT_MS = 65000;
+const CHAT_TIMEOUT_MS = Number.parseInt(process.env.GEMINI_CHAT_TIMEOUT_MS, 10) || 18000;
 
 let cachedClient = null;
 
@@ -84,7 +85,13 @@ function getGeminiClient() {
 
   if (!cachedClient) {
     const { GoogleGenAI } = require('@google/genai');
-    cachedClient = new GoogleGenAI({ apiKey: apiKey.trim() });
+    cachedClient = new GoogleGenAI({
+      apiKey: apiKey.trim(),
+      httpOptions: {
+        timeout: CHAT_TIMEOUT_MS,
+        retryOptions: { attempts: 1 },
+      },
+    });
   }
 
   return cachedClient;
@@ -184,25 +191,38 @@ async function embedQuery(queryText) {
 async function generateDiscountInsight({ question, policies, products, discountSummary, model: preferredModel }) {
   const ai = getGeminiClient();
 
+  const compactPolicies = (policies || []).map((p) => ({
+    source: p.source_file,
+    section: p.metadata && p.metadata.section,
+    rule: String(p.content || '').slice(0, 700),
+  }));
+
+  const compactProducts = (products || []).map((p) => ({
+    sku: p.sku,
+    name: p.name,
+    brand: p.brand,
+    category: p.category,
+    price_inr: p.price_inr,
+    mrp_inr: p.mrp_inr,
+    cost_inr: p.cost_inr,
+    discount_pct: p.current_discount_pct,
+    min_margin_pct: p.min_margin_pct,
+    stock: p.stock_quantity,
+    sold_30d: p.units_sold_30d,
+    sizes: p.available_sizes,
+    release_date: p.release_date,
+  }));
+
   const prompt = [
     'You are the Stride Copilot AI Assistant helping Footwear Product Managers in India decide safe, profitable discounts.',
-    'Follow the retrieved company policies strictly (especially gross margin floors, new-launch caps, and low-stock freeze rules).',
-    'Cite exact SKUs, MRP/price/cost in INR, 30-day units sold, stock quantity, and historical festival/holiday uplift numbers from the provided context.',
-    'Never invent SKUs or numbers that are not in the context.',
-    '',
-    `### Product Manager Question\n${question}`,
-    '',
-    `### Relevant Company Policy Rules\n${JSON.stringify(policies, null, 2)}`,
-    '',
-    `### Matching Footwear Products\n${JSON.stringify(products, null, 2)}`,
-    '',
-    `### Historical Festival, Holiday & Regular Discount Benchmarks\n${JSON.stringify(discountSummary, null, 2)}`,
-    '',
-    'Provide a concise, actionable recommendation with:',
-    '1. Recommended discount range (%) and target event/timing',
-    '2. Top candidate SKUs (with current price, cost, projected discounted price, and projected gross margin %)',
-    '3. Policy compliance check (why each SKU passes or is blocked by guardrails)',
-  ].join('\n');
+    'Follow the retrieved company policies strictly (gross margin floors, new-launch caps, low-stock <15 freeze rules).',
+    'Cite exact SKUs, INR prices/cost, 30d sales, stock, and historical festival/holiday uplift numbers from the context. Never invent SKUs or numbers.',
+    `Question: ${question}`,
+    `Policies: ${JSON.stringify(compactPolicies)}`,
+    `Products: ${JSON.stringify(compactProducts)}`,
+    `HistoricalBenchmarks: ${JSON.stringify(discountSummary || [])}`,
+    'Respond concisely with: 1) Recommended discount range (%) & timing, 2) Top candidate SKUs (current price, cost, projected sale price, projected margin %), 3) Policy compliance check.',
+  ].join('\n\n');
 
   const candidates = getChatModelCandidates(preferredModel);
   let lastErr = null;
