@@ -104,6 +104,7 @@ async function searchVectors(req, res, next) {
     const brand = typeof body.brand === 'string' && body.brand.trim() ? body.brand.trim() : undefined;
     const maxPrice = body.maxPrice !== undefined ? Number(body.maxPrice) : undefined;
     const minStock = body.minStock !== undefined ? Number(body.minStock) : undefined;
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
 
     if (maxPrice !== undefined && (!Number.isFinite(maxPrice) || maxPrice < 0)) {
       return res.status(400).json({ error: '"maxPrice" must be a non-negative number.' });
@@ -147,6 +148,7 @@ async function discountInsight(req, res, next) {
     const eventType = typeof body.eventType === 'string' && body.eventType.trim() ? body.eventType.trim() : undefined;
     const maxPrice = body.maxPrice !== undefined ? Number(body.maxPrice) : undefined;
     const minStock = body.minStock !== undefined ? Number(body.minStock) : undefined;
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
 
     let { products, policies } = await hybridSearch({
       queryText: question,
@@ -199,15 +201,22 @@ async function discountInsight(req, res, next) {
       eventType,
     });
 
-    const recommendation = await generateDiscountInsight({
+    const insightResult = await generateDiscountInsight({
       question,
       policies,
       products,
       discountSummary: historicalBenchmarks,
+      model,
     });
+
+    const recommendation =
+      typeof insightResult === 'string' ? insightResult : insightResult.text;
+    const modelUsed =
+      typeof insightResult === 'string' ? undefined : insightResult.modelUsed;
 
     return res.json({
       question,
+      modelUsed,
       recommendation,
       matchedProducts: products,
       matchedPolicies: policies,

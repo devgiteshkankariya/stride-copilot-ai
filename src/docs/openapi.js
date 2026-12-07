@@ -246,6 +246,11 @@ const openApiSpec = {
                   maxPrice: { type: 'integer' },
                   minStock: { type: 'integer', example: 40 },
                   limit: { type: 'integer', default: 8 },
+                  model: {
+                    type: 'string',
+                    description: 'Optional Gemini chat model override (falls back automatically on 503/429)',
+                    example: 'gemini-4-hydrogen',
+                  },
                 },
               },
             },

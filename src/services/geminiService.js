@@ -1,10 +1,30 @@
 const EMBEDDING_MODEL = 'gemini-embedding-001';
 const CHAT_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-argon', 'gemini-3.1-flash-lite'];
 const EMBEDDING_DIMENSIONS = 768;
 const MAX_EMBED_RETRIES = 3;
 const MAX_RETRY_WAIT_MS = 65000;
 
 let cachedClient = null;
+
+function getChatModelCandidates(preferredModel) {
+  const primary = (preferredModel || process.env.GEMINI_CHAT_MODEL || CHAT_MODEL).trim();
+  const envFallbacks = process.env.GEMINI_FALLBACK_MODELS
+    ? process.env.GEMINI_FALLBACK_MODELS.split(',').map((m) => m.trim()).filter(Boolean)
+    : DEFAULT_FALLBACK_MODELS;
+  return Array.from(new Set([primary, ...envFallbacks]));
+}
+
+function isFallbackEligibleError(err) {
+  const status = err && (err.status || err.code);
+  if ([404, 429, 500, 502, 503, 504].includes(status)) {
+    return true;
+  }
+  const msg = String((err && err.message) || '');
+  return /\b(404|429|500|502|503|504)\b|high demand|unavailable|overloaded|resource_exhausted|quota/i.test(
+    msg
+  );
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -161,7 +181,7 @@ async function embedQuery(queryText) {
  * }} params
  * @returns {Promise<string>}
  */
-async function generateDiscountInsight({ question, policies, products, discountSummary }) {
+async function generateDiscountInsight({ question, policies, products, discountSummary, model: preferredModel }) {
   const ai = getGeminiClient();
 
   const prompt = [
@@ -184,18 +204,49 @@ async function generateDiscountInsight({ question, policies, products, discountS
     '3. Policy compliance check (why each SKU passes or is blocked by guardrails)',
   ].join('\n');
 
-  const interaction = await ai.interactions.create({
-    model: CHAT_MODEL,
-    input: prompt,
-  });
+  const candidates = getChatModelCandidates(preferredModel);
+  let lastErr = null;
 
-  return interaction.output_text || '';
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        input: prompt,
+      });
+
+      return {
+        text: interaction.output_text || '',
+        modelUsed: model,
+      };
+    } catch (err) {
+      lastErr = err;
+      const hasNext = i < candidates.length - 1;
+      if (hasNext && isFallbackEligibleError(err)) {
+        console.warn(
+          `Gemini model "${model}" failed (${err.message}); falling back to "${candidates[i + 1]}"...`
+        );
+        continue;
+      }
+      break;
+    }
+  }
+
+  const finalErr = new Error(
+    `All Gemini chat models unavailable (${candidates.join(', ')}): ${
+      (lastErr && lastErr.message) || 'Unknown error'
+    }`
+  );
+  finalErr.status = (lastErr && Number.isInteger(lastErr.status) && lastErr.status) || 503;
+  throw finalErr;
 }
 
 module.exports = {
   EMBEDDING_MODEL,
   CHAT_MODEL,
+  DEFAULT_FALLBACK_MODELS,
   EMBEDDING_DIMENSIONS,
+  getChatModelCandidates,
   toPgVectorLiteral,
   embedTexts,
   embedQuery,
